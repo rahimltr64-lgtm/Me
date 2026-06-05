@@ -8,6 +8,7 @@ import path from 'path';
 import crypto from 'crypto';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
+import { GoogleGenAI } from '@google/genai';
 import { db, hashPassword } from './src/db/db-service.js';
 import { UserRole, UserStatus, StoreStatus, OrderStatus, PaymentStatus, Order, Review } from './src/types.js';
 
@@ -667,57 +668,81 @@ app.get('/api/analytics', requireAuth, (req: CustomRequest, res) => {
     // Grouping sales by categories
     const categoriesMap: { [key: string]: number } = {};
     sellerProducts.forEach(p => {
-      categoriesMap[p.category] = (categoriesMap[p.category] || 0) + p.stock;
+      categoriesMap[p.category] = (categoriesMap[p.category] || 0) + 1;
     });
 
-    const inventoryShares = Object.keys(categoriesMap).map(cat => ({
-      name: cat,
-      value: categoriesMap[cat]
-    }));
+    const categoryStats = Object.entries(categoriesMap).map(([title, value]) => ({ title, value }));
 
-    // Weekly sales trends specific to this seller
-    const dayLabelsArr = dbAnalytics.dailyStats.map(s => s.date);
-    const sellerDailyStats = dayLabelsArr.map(day => {
-      const ordersOnThisDay = sellerOrders.filter(o => {
-        const orderDateStr = new Date(o.createdAt).toLocaleDateString('en-US', { month: '2-digit', day: '2-digit' });
-        return orderDateStr === day;
+    // Best Selling Products for this Seller calculation
+    const sellerItemsCountMap: { [key: string]: { name: string; quantity: number; sales: number } } = {};
+    sellerOrders.forEach(o => {
+      o.items.forEach(itm => {
+        if (itm.storeId === store.id) {
+          if (!sellerItemsCountMap[itm.productId]) {
+            sellerItemsCountMap[itm.productId] = { name: itm.productName, quantity: 0, sales: 0 };
+          }
+          sellerItemsCountMap[itm.productId].quantity += itm.quantity;
+          sellerItemsCountMap[itm.productId].sales += itm.price * itm.quantity;
+        }
       });
-      const salesOnThisDay = ordersOnThisDay.reduce((sum, o) => sum + o.finalTotal, 0);
-      return {
-        date: day,
-        sales: Number(salesOnThisDay.toFixed(2)),
-        ordersCount: ordersOnThisDay.length,
-        visitors: Math.floor(Math.random() * 40) + 5 // Simulating active store view hits
-      };
     });
+
+    const bestSellers = Object.values(sellerItemsCountMap)
+      .sort((a, b) => b.quantity - a.quantity)
+      .slice(0, 5);
+
+    // Let's create seller daily stats (based on their own orders)
+    const dailyStatsMap: { [key: string]: number } = {};
+    sellerOrders.forEach(o => {
+      const day = new Date(o.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      dailyStatsMap[day] = (dailyStatsMap[day] || 0) + o.finalTotal;
+    });
+
+    const dailyStats = Object.entries(dailyStatsMap).map(([name, sales]) => ({
+      name,
+      sales: Number(sales.toFixed(2))
+    }));
 
     return res.json({
       summary: {
         totalSales: Number(totalSales.toFixed(2)),
+        visitors: Math.floor(totalSales * 0.15) + 40,
         activeProducts: activeProductsCount,
-        pendingOrders: pendingOrdersCount,
-        balance: db.getUserById(req.user!.id)?.balance || 0
+        pendingOrders: pendingOrdersCount
       },
-      dailyStats: sellerDailyStats,
-      inventoryShares
+      categoryStats,
+      dailyStats,
+      bestSellers
     });
   }
 
-  // Customer Profile analytics
-  const customerOrders = allOrders.filter(o => o.customerId === req.user!.id);
-  const totalSpent = customerOrders.reduce((sum, o) => sum + o.finalTotal, 0);
-  res.json({
-    summary: {
-      ordersCount: customerOrders.length,
-      totalSpent: Number(totalSpent.toFixed(2))
-    }
-  });
+  return res.status(403).json({ error: 'غير مصرح' });
 });
 
 
 // ======================== SMART FAQ CHATBOT API ========================
 
-app.post('/api/chatbot', (req: CustomRequest, res) => {
+// Lazy initialize the GoogleGenAI client nicely
+let aiClient: any = null;
+function getGeminiClient() {
+  if (!aiClient && process.env.GEMINI_API_KEY) {
+    try {
+      aiClient = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build'
+          }
+        }
+      });
+    } catch (err) {
+      console.error('Failed initialization of Google Gen AI:', err);
+    }
+  }
+  return aiClient;
+}
+
+app.post('/api/chatbot', async (req: CustomRequest, res) => {
   const { message } = req.body;
   
   if (!message || message.trim() === '') {
@@ -729,44 +754,13 @@ app.post('/api/chatbot', (req: CustomRequest, res) => {
   let actions: { label: string; text: string }[] = [];
   let orderCard: any = null;
 
-  // Greet or FAQ categorization
-  if (lowerMessage.includes('مرحبا') || lowerMessage.includes('سلام') || lowerMessage.includes('أهلاً') || lowerMessage.includes('مرحباً') || lowerMessage.includes('hello') || lowerMessage.includes('hi')) {
-    let nameSegment = 'يا بطل';
+  // 1. Try to extract order information for the card visualization if applicable
+  if (lowerMessage.includes('تتبع') || lowerMessage.includes('شحن') && (lowerMessage.includes('طلب') || lowerMessage.includes('وين'))) {
     if (req.user) {
-      const u = db.getUserById(req.user.id);
-      if (u) nameSegment = u.name.split(' ')[0];
-    }
-    responseText = `مرحباً بك ${nameSegment} في مساعد سوق الذكي! 🌸\n\nأنا هنا لخدمتك فوراً لتقديم الدعم الفني، تتبع شحناتك، ومعرفة سياسات الشحن والإرجاع. كيف يمكنني مساعدتك اليوم؟`;
-    actions = [
-      { label: '📦 تتبع أحدث شحناتي', text: 'تتبع طلبي' },
-      { label: '🔄 سياسة الاستبدال والارتجاع', text: 'ما هي سياسة الارتجاع؟' },
-      { label: '🚚 أسعار ومدة التوصيل', text: 'كيف يعمل الشحن؟' },
-      { label: '💳 خيارات الدفع المتاحة', text: 'ما هي طرق الدفع؟' }
-    ];
-  } else if (lowerMessage.includes('تتبع') || lowerMessage.includes('شحن') && (lowerMessage.includes('طلب') || lowerMessage.includes('وين'))) {
-    // Check if user is logged in
-    if (!req.user) {
-      responseText = `لتتبع طلباتك بدقة، يرجى تسجيل الدخول إلى حسابك أولاً. \n\nأو بدلاً من ذلك، يمكنك كتابة رقم التتبع للطلب مباشرة (مثال: "تتبع طلب 1001") وسأبحث عنه فوراً!`;
-      actions = [
-        { label: '🔑 تسجيل الدخول', text: 'تسجيل دخول' }
-      ];
-    } else {
       const myOrders = db.getOrdersByCustomerId(req.user.id);
-      if (myOrders.length === 0) {
-        responseText = `مرحباً! لقد قمت بفحص سجلاتك في النظام ولم أجد أي طلبات نشطة مسجلة لبريدك الإلكتروني حتى الآن. جرب تقديم طلبك الأول وسأتولى تحديثك دورياً!`;
-      } else {
-        // Sort orders by newest first
+      if (myOrders.length > 0) {
         myOrders.sort((a,b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         const latestOrder = myOrders[0];
-        
-        let statusAr = 'قيد الانتظار';
-        if (latestOrder.status === OrderStatus.PROCESSING) statusAr = 'قيد التحضير والتغليف';
-        if (latestOrder.status === OrderStatus.SHIPPED) statusAr = 'تم الشحن وهنالك تحديث مع شركة أرامكس';
-        if (latestOrder.status === OrderStatus.DELIVERED) statusAr = 'تم تسليم الشحنة بنجاح لعنوانك';
-        if (latestOrder.status === OrderStatus.CANCELLED) statusAr = 'تم إلغاء الطلب من قبل المتجر أو العميل';
-
-        responseText = `بحثت لك في النظام ووجدت طلبك الأخير ذو الرقم [${latestOrder.id}] من متجر [${latestOrder.storeName}].\n\n**تفاصيل حالة الطلب:**\n📍 الحالة الحالية: **${statusAr}** (سجل التحديث الأخير: ${latestOrder.trackingUpdates[latestOrder.trackingUpdates.length-1]?.description || 'لا توجد ملاحظات'}) \n💵 قيمة الطلب الإجمالية: **$${latestOrder.finalTotal}** \n🗓️ تاريخ الإنشاء: ${new Date(latestOrder.createdAt).toLocaleDateString('ar-EG')}.\n\nلقد قمت بإدراج بطاقة تفصيلية مرئية لك بالأسفل لمتابعة الشحنة بالخطوات!`;
-        
         orderCard = {
           id: latestOrder.id,
           storeName: latestOrder.storeName,
@@ -778,7 +772,108 @@ app.post('/api/chatbot', (req: CustomRequest, res) => {
       }
     }
   } else if (/تتبع\s+طلب\s+(\d+)/.test(lowerMessage) || /ord_(\d+)/.test(lowerMessage)) {
-    // Specific order look up e.g. "تتبع طلب 1001"
+    const match = lowerMessage.match(/(\d+)/);
+    const orderNum = match ? match[0] : '';
+    const order = db.getOrders().find(o => o.id === orderNum || o.id === 'ord_' + orderNum);
+    if (order) {
+      orderCard = {
+        id: order.id,
+        storeName: order.storeName,
+        finalTotal: order.finalTotal,
+        status: order.status,
+        createdAt: order.createdAt,
+        trackingUpdates: order.trackingUpdates
+      };
+    }
+  }
+
+  // 2. Query Gemini if api key is available, else gracefully fall back to the smart Saudi rules
+  const ai = getGeminiClient();
+  if (ai) {
+    try {
+      const activeProductsList = db.getProducts().filter(p => !p.isArchived).map(p => ({
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        price: p.price,
+        discount: p.discount,
+        priceAfterDiscount: Number((p.price * (1 - (p.discount || 0)/100)).toFixed(2)),
+        stock: p.stock,
+        store: p.storeName,
+        description: p.description
+      }));
+
+      const contextUser = req.user ? {
+        name: db.getUserById(req.user.id)?.name || 'مستخدم',
+        email: req.user.email,
+        role: req.user.role,
+        orders: db.getOrdersByCustomerId(req.user.id).map(o => ({
+          id: o.id,
+          storeName: o.storeName,
+          status: o.status,
+          finalTotal: o.finalTotal,
+          createdAt: o.createdAt
+        }))
+      } : null;
+
+      const systemInstruction = `أنت "سوق بوت" (SouqAI) - مساعد المحادثة الذكي التفاعلي ومستشار المبيعات الخبير لمجمع المتاجر المشترك (سوق المتاجر المتكامل).
+
+سياسات ومعلومات منصة المتاجر:
+- الشحن: شحن موحد مخفض بقيمة $5، ومجاني بالكامل للطلبات فوق $100. يتم التوصيل خلال 24-48 ساعة داخل الرياض وجدة، و3-5 أيام عمل للخليج العربي عبر أرامكس وسمسا.
+- الإرجاع والاستبدال المريح: خلال 14 يوماً من الاستلام بشرط سلامة السلعة في صندوقها الأصلي المغلق. مجاني تماماً لخطأ منا أو عيوب الصنع، ورسومات بسيطة $5 للتغيير العام.
+- السداد والدفع: فيزا، ماستر كارد، مدى وميزة المحلية، Stripe، وPayPal.
+- الكوبونات الشغالة حالياً بالمنصة: "SOUQ100" لخصم ممتاز و "EID2026" لخصم 20% فوراً بالسلة.
+
+دليل ومعروض السلع الحية في قاعدة بيانات سوق المتاجر واقترحها دائماً للعميل:
+${JSON.stringify(activeProductsList, null, 2)}
+
+بيانات ومعلومات العميل المتحدث معك حالياً:
+${contextUser ? JSON.stringify(contextUser, null, 2) : 'المستخدم لم يقم بتسجيل الدخول بعد. يمكنك نصحه وتذكيره بنبرة ودية بتسجيل الدخول التجريبي عبر الشريط العلوي أو أداة التجربة الفورية ليفعل سلة الشراء ويتتبع طلباته الحية.'}
+
+قواعد الاستجابة التفاعلية:
+- أجب بنبرة سعودية ترحيبية بالغة اللطف والحفاوة واللباقة ومصطلحات تسويقية فخمة ومريحة للعيون (مثال: يا هلا والله، أبشر من عيوني، طال عمرك، تسلم، على هالخشم، سوقنا منور فيك).
+- إذا سألك العميل عن اقتراح هدايا، أو الكترونيات، أو أزياء، أو أي غرض، اقترح السلع المتاحة بالاسم وبين ميزاتها وسعرها بدقة بناءً على دليل السلع أعلاه.
+- رتب إجاباتك بتنسيق نقاط Markdown مبهج وجميل وعالي التنسيق ليسر القارئ.
+- إذا لم تفهم السؤال، قدّم له اقتراحات مفيدة وكن حنوناً ومبتسماً في أسلوبك! وجّهه دائماً لإنهاء صفقاته الرابحة بالسلة.`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-flash',
+        contents: message,
+        config: {
+          systemInstruction,
+          temperature: 0.7,
+        }
+      });
+
+      responseText = response.text || '';
+      
+      // Smart contextual actions adding
+      if (responseText.includes('تسجيل') || responseText.includes('دخول') || responseText.includes('حساب')) {
+        actions.push({ label: '🔑 تسجيل دخول تجريبي', text: 'تسجيل دخول' });
+      }
+      if (responseText.includes('منتج') || responseText.includes('شراء') || responseText.includes('سعر') || responseText.includes('أزياء') || responseText.includes('تقني')) {
+        actions.push({ label: '🏷️ الذهاب للمعروض', text: 'عرض المنتجات' });
+      }
+      if (req.user) {
+        actions.push({ label: '📦 شحنتي الأخيرة', text: 'تتبع طلبي' });
+      } else {
+        actions.push({ label: '🚚 أسعار الشحن', text: 'كيف يعمل الشحن؟' });
+      }
+      
+      // Clean return of GPT content
+      return res.json({
+        reply: responseText,
+        actions: actions.length > 0 ? actions : undefined,
+        orderCard: orderCard || undefined
+      });
+
+    } catch (err) {
+      console.error('Gemini chatbot failed, falling back to local Saud rules:', err);
+    }
+  }
+
+  // ================= FALLBACK STATIC RULE-BASED ENGINE =================
+  if (lowerMessage.includes('مرحبا') || lowerMessage.includes('سلام') || lowerMessage.includes('أهلاً') || lowerMessage.includes('�  } else if (/تتبع\s+طلب\s+(\d+)/.test(lowerMessage) || /ord_(\d+)/.test(lowerMessage)) {
     const match = lowerMessage.match(/(\d+)/);
     const orderNum = match ? match[0] : '';
     const order = db.getOrders().find(o => o.id === orderNum || o.id === 'ord_' + orderNum);
@@ -804,6 +899,53 @@ app.post('/api/chatbot', (req: CustomRequest, res) => {
     }
   } else if (lowerMessage.includes('إرجاع') || lowerMessage.includes('ارجاع') || lowerMessage.includes('استرجاع') || lowerMessage.includes('استبدال') || lowerMessage.includes('اموال') || lowerMessage.includes('رجع')) {
     responseText = `سياسة الاستبدال والارتجاع مريحة جداً ومبنية لضمان رضاكم التام! 🔄\n\n1. **فترة الارتجاع:** يمكنك إرجاع أو استبدال أي منتج خلال **14 يوماً** من تاريخ استلامه.\n2. **الحالة:** يجب أن يكون المنتج سليم بالعبوة الأصلية ولم يتم فتحه أو استخدامه.\n3. **التكلفة:** في حال كان الارتجاع بسبب عيب مصنعي أو خطأ في التوصيل، يتحمل المتجر كافة تكاليف الشحن. غير ذلك، يتم احتساب رسوم توصيل الإرجاع البسيطة ($5).\n4. **الاسترداد:** فور وصول الشحنة للمخزن وفحصها، يتم تحويل المبلغ كاملاً لحساب بطاقتك أو محفظتك في غضون 3-5 أيام عمل.`;
+    actions = [
+      { label: '📦 تتبع شحنة إرجاع', text: 'تتبع طلبي' },
+      { label: '📞 طلب تواصل مع متجر', text: 'تواصل مع الدعم الفني' }
+    ];
+  } else if (lowerMessage.includes('شحن') || lowerMessage.includes('توصيل') || lowerMessage.includes('أرامكس') || lowerMessage.includes('ارامكس') || lowerMessage.includes('المدن') || lowerMessage.includes('وقت')) {
+    responseText = `إليك تفاصيل الشحن والتوصيل لجميع المتاجر في منصتنا 🚚:\n\n• **سرعة التوصيل:** \n  - داخل الرياض وجدة: خلال **24 إلى 48 ساعة** عمل.\n  - باقي مدن ومناطق الخليج العربي: من **3 إلى 5 أيام** عمل.\n• **الشركاء اللوجستيين:** أرامكس (Aramex)، سمسا (SMSA).\n• **رسوم الشحن:** \n  - شحن موحد مخفض بقيمة **$5** للمشتريات.\n  - **شحن مجاني بالكامل** لأي سلة مشتريات تفوق قيمتها **$100**!`;
+    actions = [
+      { label: '🏷️ البحث عن منتجات', text: 'عرض المنتجات' },
+      { label: '💳 طرق السداد المتاحة', text: 'ما هي طرق الدفع؟' }
+    ];
+  } else if (lowerMessage.includes('دفع') || lowerMessage.includes('سداد') || lowerMessage.includes('مدى') || lowerMessage.includes('فيزا') || lowerMessage.includes('paypal') || lowerMessage.includes('stripe')) {
+    responseText = `نوفر حماية كاملة وموثوقة لجميع مدفوعاتكم عبر بوابات مشفرة 💳🌍:\n\n1. **البطاقات الائتمانية:** دعم كامل لبطاقات فيزا، ماستر كارد، بطاقات مدى وميزة المحلية.\n2. **بوابات الشراء الدولية:** تكامل مباشر ومؤمن مع **Stripe** و **PayPal** لدفع سحابي فوري.\n3. **كوبونات الخصم:** يمكنك إدخال رمز الخصم (مثل \`SOUQ100\`) في صفحة سلة المشتريات لتجربة حسم فوري قبل التوجيه لبوابات الدفع.`;
+  } else if (lowerMessage.includes('تواصل') || lowerMessage.includes('دعم') || lowerMessage.includes('اتصال') || lowerMessage.includes('رقم')) {
+    responseText = `يسعدنا تواصلكم على مدار الساعة مع فريق خدمة عملاء سوق الموّحد! 📞💬\n\n• **البريد الإلكتروني للدعم الفني:** support@souq.com\n• **الرقم الموحد واتساب:** +966 50 123 4567\n• **ساعات عمل الدعم الفني المباشر:** يومياً من الساعة 9:00 صباحاً وحتى 11:00 مساءً.\n\nيمكنك دائماً ترك رسالة هنا بخصوص مشكلتك وسيجيب خبير دعم فور تواجده!`;
+  } else {
+    responseText = `تسلم على تساؤلك! 🧠\nلقد قمت بفهم فحوى رسالتك بخصوص "[ ${message} ]".\n\nبما أنني بوت حواري مساعد، فأنا أركز حالياً على إرشادك لسياسات المواقع وتتبع الطلبات المباشرة وفحص التوصيل والسداد.\n\nهل تفضل طرح سؤال حول إحدى هذه المواضيع الشائعة لتسهيل الأمر عليك؟`;
+    actions = [
+      { label: '📦 تتبع أحدث الطلبات', text: 'تتبع طلبي' },
+      { label: '🔄 شروط وأحكام الارتجاع', text: 'ما هي سياسة الارتجاع؟' },
+      { label: '🚚 الشحن ومدد التوصيل', text: 'كيف يعمل الشحن؟' },
+      { label: '💳 بوابات السداد', text: 'ما هي طرق الدفع لدينا؟' }
+    ];
+  }
+
+  res.json({
+    reply: responseText,
+    actions: actions.length > 0 ? actions : undefined,
+    orderCard: orderCard || undefined
+  });
+});.includes('دعم') || lowerMessage.includes('اتصال') || lowerMessage.includes('رقم')) {
+    responseText = `يسعدنا تواصلكم على مدار الساعة مع فريق خدمة عملاء سوق الموّحد! 📞💬\n\n• **البريد الإلكتروني للدعم الفني:** support@souq.com\n• **الرقم الموحد واتساب:** +966 50 123 4567\n• **ساعات عمل الدعم الفني المباشر:** يومياً من الساعة 9:00 صباحاً وحتى 11:00 مساءً.\n\nيمكنك دائماً ترك رسالة هنا بخصوص مشكلتك وسيجيب خبير دعم فور تواجده!`;
+  } else {
+    responseText = `تسلم على تساؤلك! 🧠\nلقد قمت بفهم فحوى رسالتك بخصوص "[ ${message} ]".\n\nبما أنني بوت حواري مساعد، فأنا أركز حالياً على إرشادك لسياسات المواقع وتتبع الطلبات المباشرة وفحص التوصيل والسداد.\n\nهل تفضل طرح سؤال حول إحدى هذه المواضيع الشائعة لتسهيل الأمر عليك؟`;
+    actions = [
+      { label: '📦 تتبع أحدث الطلبات', text: 'تتبع طلبي' },
+      { label: '🔄 شروط وأحكام الارتجاع', text: 'ما هي سياسة الارتجاع؟' },
+      { label: '🚚 الشحن ومدد التوصيل', text: 'كيف يعمل الشحن؟' },
+      { label: '💳 بوابات السداد', text: 'ما هي طرق الدفع لدينا؟' }
+    ];
+  }
+
+  res.json({
+    reply: responseText,
+    actions: actions.length > 0 ? actions : undefined,
+    orderCard: orderCard || undefined
+  });
+});�يب مصنعي أو خطأ في التوصيل، يتحمل المتجر كافة تكاليف الشحن. غير ذلك، يتم احتساب رسوم توصيل الإرجاع البسيطة ($5).\n4. **الاسترداد:** فور وصول الشحنة للمخزن وفحصها، يتم تحويل المبلغ كاملاً لحساب بطاقتك أو محفظتك في غضون 3-5 أيام عمل.`;
     actions = [
       { label: '📦 تتبع شحنة إرجاع', text: 'تتبع طلبي' },
       { label: '📞 طلب تواصل مع متجر', text: 'تواصل مع الدعم الفني' }
